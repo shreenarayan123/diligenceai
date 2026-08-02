@@ -60,6 +60,12 @@ describe("idempotency (invariant 3)", () => {
       amount: 100,
     });
     expect(second.ok).toBe(false);
+    if (second.ok) return;
+    // The rejection must name the resolution that actually did it -- a
+    // caller with a fresh/different key needs more than "not stalled".
+    if (!first.ok) return;
+    expect(second.error).toContain(first.resolution.id);
+    expect(second.error).toContain("executed");
 
     expect(await countRows("resolutions", orderId)).toBe(1);
     expect(await countRows("audit_log", orderId)).toBe(1);

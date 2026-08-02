@@ -13,6 +13,7 @@
     "dev": "tsx watch src/index.ts",
     "db:migrate": "tsx scripts/migrate.ts",
     "db:seed": "tsx scripts/seed.ts",
+    "db:seed:refund-test": "tsx scripts/seedRefundEligible.ts",
     "db:reset": "tsx scripts/reset.ts",
     "test": "vitest run",
     "test:watch": "vitest"

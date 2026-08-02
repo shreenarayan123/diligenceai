@@ -73,9 +73,22 @@ export async function resolveOrder(input: ResolveOrderInput): Promise<ResolveOrd
     }
 
     if (order.status !== "stalled") {
+      // Identify which resolution actually caused the terminal transition,
+      // so a caller retrying with a fresh/different idempotency_key (not a
+      // literal retry, but e.g. a new session unaware the order is done)
+      // gets a precise answer instead of a bare status string.
+      const { rows: terminalRows } = await client.query<ResolutionRow>(
+        `select * from resolutions where order_id = $1 and outcome in ('executed', 'routed')
+         order by created_at desc limit 1`,
+        [order_id],
+      );
+      const terminal = terminalRows[0];
       return {
         ok: false,
-        error: `order ${order_id} is not in a stalled state (status='${order.status}')`,
+        error: terminal
+          ? `order ${order_id} was already resolved via resolution ${terminal.id} ` +
+            `(action_type='${terminal.action_type}', outcome='${terminal.outcome}')`
+          : `order ${order_id} is not in a stalled state (status='${order.status}')`,
       };
     }
     if (!order.stall_reason) {
