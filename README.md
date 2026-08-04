@@ -98,7 +98,19 @@ exactly 150, `paid_amount` exactly equal, order at exactly the 30-day cutoff,
 `risk_score` at exactly 70), idempotent retries, concurrent same-key retry
 races, invalid-action rejection, the refund-uniqueness constraint, and that
 an out-of-band escalation approval never causes a second MCP-driven
-resolution. See `tests/`.
+resolution. See `tests/`.-
+
+## Verification
+
+`npm test` runs 26 tests covering:
+- Refund gate boundary conditions (amount exactly $150, exactly at paid_amount,
+  order exactly 30 days old, risk score exactly 70)
+- Idempotent retry (same idempotency_key returns the original resolution)
+- Concurrent retry race (simultaneous calls with the same key resolve to one row)
+- Invalid action rejected for a given stall_reason
+- Order-status guard: a resolved order rejects further resolution attempts,
+  naming the original resolution, even with a different idempotency_key
+- Audit-log insert-only enforcement at the DB role/grant level
 
 ## Architecture
 
@@ -122,85 +134,4 @@ resolution. See `tests/`.
 - `src/server.ts` / `src/index.ts` — tool registration and the stateless
   streamable-HTTP transport (Express).
 
-## How `resolve_order` enforces the spec's invariants
 
-1. **Idempotency (invariant 3).** Checked twice: once immediately (fast
-   path for a key that's already fully committed), and again immediately
-   after acquiring the order's row lock (`SELECT ... FOR UPDATE`) — this
-   second check is what makes the concurrent-retry race correct, since a
-   competing request holding the same idempotency_key blocks on that lock
-   and only proceeds once the winner has committed. The actual insert uses
-   `INSERT ... ON CONFLICT (idempotency_key) DO NOTHING RETURNING *` as a
-   final backstop.
-2. **Refund gate.** All five conditions (`amount <= 150`, `amount <=
-   paid_amount`, order age `<= 30 days`, `risk_score < 70`, latest
-   fulfillment event is `exception_verified`, no prior `refund_direct`
-   resolution at this order+amount) are evaluated inside the same
-   transaction that will insert the resulting row. Any failure escalates
-   instead of executing.
-3. **Refund uniqueness (invariant 2).** If a `refund_direct` resolution
-   already exists for this order+amount (executed *or* escalated), the
-   partial unique index forbids inserting a second one — `resolveOrder`
-   detects this via the gate's own "no prior refund at amount" check and
-   returns the existing resolution instead of attempting a duplicate insert.
-4. **Action-vs-stall_reason (invariant 4).** `resolve_order` looks up the
-   order's current `stall_reason` under the row lock and rejects any action
-   not in `VALID_ACTIONS_BY_STALL_REASON` for it.
-5. **Escalation approval never auto-executes.** There is intentionally no
-   code path, anywhere, that reads `escalations.status` and reacts to it —
-   approving an escalation (done outside this MCP, exactly as the spec
-   describes) cannot trigger a refund or a second resolution because
-   nothing in this server ever looks at that column.
-
-## Notable spec-implementation choices
-
-The spec leaves a few things underspecified; here's what was decided and why:
-
-- **`resolve_order`'s `action` values.** The spec's data model doesn't
-  enumerate `resolutions.action_type` values explicitly, only says valid
-  actions differ per `stall_reason` (e.g. "only `refund_direct`/`escalate`
-  are valid for a refund-eligible stall"). Implemented as five literal
-  action strings: `refund_direct`, `escalate`, `route_payment_team`,
-  `route_inventory_team`, `route_address_correction`. `escalate` lets an
-  agent force a manager-approval escalation for a `carrier_exception` order
-  without attempting the gate (e.g. when it already knows from
-  `diagnose_stalled_order` that a condition will fail) — distinct from a
-  `refund_direct` attempt that fails the gate and gets escalated
-  automatically.
-- **Refund-direct + uniqueness interaction.** Invariant 2's unique index is
-  on `(order_id, action_type, amount)` for `action_type = 'refund_direct'`,
-  with no `outcome` in the key — so it also blocks a second *escalated*
-  `refund_direct` attempt at the same amount, not just a second executed
-  one. `resolve_order` treats "a refund_direct resolution already exists at
-  this amount" as its own case (checked via the gate's fifth condition):
-  it returns the existing resolution rather than trying (and failing) to
-  insert a duplicate.
-- **`resolutions.escalation_id` vs `escalations.resolution_id`.** The data
-  model gives both tables a foreign key to each other, which is circular.
-  Since `escalations.resolution_id` is `NOT NULL`, the insert order is:
-  resolutions row first (`escalation_id` transiently `NULL`) → escalations
-  row (pointing at the resolution) → `UPDATE resolutions SET
-  escalation_id = ...`, all in one transaction. Postgres `CHECK` constraints
-  can't be declared `DEFERRABLE` (unlike `UNIQUE`/`FK`), so "escalation_id
-  is set iff outcome = 'escalated'" is enforced by `resolveOrder.ts`, not a
-  DB constraint — see the comment in `001_schema.sql`.
-- **`payments`/`inventory_reservations` have no "attempted at" timestamp**
-  in the spec's data model (only `payments.captured_at`, null on
-  failure/pending). `get_order_timeline` falls back to the order's
-  `created_at` for those rows so they still appear in the merged log, and
-  flags them with `event_time_is_estimate: true`.
-- **Carrier-exception verification** is modeled as two `fulfillment_events`
-  status values, `exception_verified` / `exception_unverified`, rather than
-  adding a column not in the spec's field list.
-- **`diagnose_stalled_order`'s `refund_gate_preview`** is an addition beyond
-  the spec's literal return shape: for `carrier_exception` orders it
-  previews the gate as if refunding the full `paid_amount`, clearly labeled
-  as illustrative (the actual amount comes from the caller at `resolve_order`
-  time, which re-evaluates the gate for real inside its own transaction).
-
-## Out of scope (per spec)
-
-No tool exists for a human to approve/reject an escalation — that's done
-directly against `escalations` (or a separate internal tool), outside this
-MCP. No real payment/3PL integration. No execution of the refund after
-escalation approval.
